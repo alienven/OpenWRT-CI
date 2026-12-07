@@ -4,7 +4,7 @@
 
 #安装和更新软件包
 UPDATE_PACKAGE() {
-    local PKG_NAME=$1
+    local PKG_NAME=$1      # 仅用于临时目录名 .clone-$PKG_NAME
     local PKG_REPO=$2
     local PKG_BRANCH=$3
     local PKG_SPECIAL=$4
@@ -12,36 +12,39 @@ UPDATE_PACKAGE() {
     local REPO_NAME=${PKG_REPO#*/}
     local REPO_PATH="./package/$REPO_NAME"
     local CLONE_PATH="./package/.clone-$PKG_NAME"
-    local EXTRA_LIST=($5)  # 第5个参数：空格分隔的名称列表
+    local EXTRA_LIST=($5)  # 第5个参数：空格分隔的名称列表，统一负责清理与 pkg 模式提取
 
-    # pkg 模式：$1 仅用于临时目录名 .clone-$1，清理与提取都改用 $5；$5 为空时回退为 $1
-    # 普通模式：逻辑不变，$1 与 $5 都只用于清理 feeds 旧目录
-    local PKG_LIST=()
-    if [[ "$PKG_SPECIAL" == "pkg" && ${#EXTRA_LIST[@]} -gt 0 ]]; then
-        PKG_LIST=("${EXTRA_LIST[@]}")
-    else
-        PKG_LIST=("$PKG_NAME" "${EXTRA_LIST[@]}")
+    # pkg 模式：从大杂烩仓库中按 EXTRA_LIST 提取，EXTRA_LIST 为空时跳过清理与提取
+    # 普通模式：按 EXTRA_LIST 清理 feeds 旧目录，然后整仓移动到 ./package，不做提取
+    if [[ "$PKG_SPECIAL" == "pkg" && ${#EXTRA_LIST[@]} -eq 0 ]]; then
+        echo "EXTRA_LIST is empty, skip $PKG_REPO"
+        return 0
     fi
 
     echo " "
 
-    # 删除本地可能存在的不同名称的软件包
-    for NAME in "${PKG_LIST[@]}"; do
-        # 查找匹配的目录
-        echo "Search directory: $NAME"
-        local FOUND_DIRS
-        FOUND_DIRS=$(find ./feeds/luci/ ./feeds/packages/ -maxdepth 3 -type d -iname "*$NAME*" 2>/dev/null)
+    # 删除本地可能存在的不同名称的软件包（仅按 EXTRA_LIST 匹配，$1 不参与）
+    # 清理采用模糊匹配，可连带删除同名相关的旧组件
+    if [ ${#EXTRA_LIST[@]} -eq 0 ]; then
+        echo "EXTRA_LIST is empty, skip feeds cleanup"
+    else
+        for NAME in "${EXTRA_LIST[@]}"; do
+            # 查找匹配的目录
+            echo "Search directory: $NAME"
+            local FOUND_DIRS
+            FOUND_DIRS=$(find ./feeds/luci/ ./feeds/packages/ -maxdepth 3 -type d -iname "*$NAME*" 2>/dev/null)
 
-        # 删除找到的目录
-        if [ -n "$FOUND_DIRS" ]; then
-            while read -r DIR; do
-                rm -rf "$DIR"
-                echo "Delete directory: $DIR"
-            done <<< "$FOUND_DIRS"
-        else
-            echo "Not fonud directory: $NAME"
-        fi
-    done
+            # 删除找到的目录
+            if [ -n "$FOUND_DIRS" ]; then
+                while read -r DIR; do
+                    rm -rf "$DIR"
+                    echo "Delete directory: $DIR"
+                done <<< "$FOUND_DIRS"
+            else
+                echo "Not found directory: $NAME"
+            fi
+        done
+    fi
 
     # 清理上次中断残留的临时目录，避免 git clone 报 already exists
     rm -rf "$CLONE_PATH"
@@ -51,10 +54,12 @@ UPDATE_PACKAGE() {
 
     # 处理克隆的仓库
     if [[ "$PKG_SPECIAL" == "pkg" ]]; then
-        # 按 $5 中的每个名称分别提取，命中即复制到 ./package
-        for NAME in "${PKG_LIST[@]}"; do
+        # 按 EXTRA_LIST 中的每个名称分别提取，命中即复制到 ./package
+        # 提取采用精确匹配（避免 luci-app-vantage 顺带匹配 luci-app-vantage-aps 等），
+        # 确需批量提取时可显式传通配符，例如 "luci-app-vantage*"
+        for NAME in "${EXTRA_LIST[@]}"; do
             local MATCHED
-            MATCHED=$(find "$CLONE_PATH" -mindepth 1 -maxdepth 4 -type d -iname "*$NAME*" -prune -print)
+            MATCHED=$(find "$CLONE_PATH" -mindepth 1 -maxdepth 4 -type d -iname "$NAME" -prune -print)
 
             if [ -z "$MATCHED" ]; then
                 echo "Not found in repo: $NAME"
@@ -85,10 +90,13 @@ UPDATE_PACKAGE() {
 }
 
 # 调用示例
-# UPDATE_PACKAGE "OpenAppFilter" "destan19/OpenAppFilter" "master" "" "custom_name1 custom_name2"
+# $1 仅用于临时目录名（./package/.clone-$1），不参与清理与提取，$5 才是清理/提取用的名称列表
+# UPDATE_PACKAGE "包名" "项目地址" "项目分支" "pkg，可选，pkg 模式下按 $5 从大杂烩中单独提取" "$5 名称列表，空格分隔，可选，用于清理 feeds 旧目录"
+# 普通模式（$4 为空）：按 $5 清理 feeds 旧目录后整仓移动到 ./package/<仓库名>，$5 不用于提取
 # UPDATE_PACKAGE "open-app-filter" "destan19/OpenAppFilter" "master" "" "luci-app-appfilter oaf" 这样会把原有的open-app-filter，luci-app-appfilter，oaf相关组件删除，不会出现coremark错误。
-
-# UPDATE_PACKAGE "包名" "项目地址" "项目分支" "pkg，可选，从大杂烩中单独提取包名插件"
+# pkg 模式（$4 为 pkg）：按 $5 从大杂烩仓库中逐个提取（目录名精确匹配，可用 * 通配），$5 为空则跳过清理与提取
+# UPDATE_PACKAGE "vantage" "anothaDev/luci-theme-vantage" "main" "pkg" "luci-app-vantage luci-theme-vantage"
+# UPDATE_PACKAGE "viking" "VIKINGYFY/packages" "main" "pkg" "miniupnpd luci-app-upnp"
 # UPDATE_PACKAGE "argon" "sbwml/luci-theme-argon" "openwrt-25.12"
 # UPDATE_PACKAGE "aurora" "eamonxg/luci-theme-aurora" "master"
 # UPDATE_PACKAGE "aurora-config" "eamonxg/luci-app-aurora-config" "master"
@@ -100,20 +108,21 @@ UPDATE_PACKAGE() {
 UPDATE_PACKAGE "vantage" "anothaDev/luci-theme-vantage" "main" "pkg" "luci-app-vantage luci-theme-vantage"
 
 # UPDATE_PACKAGE "momo" "nikkinikki-org/OpenWrt-momo" "main"
-# UPDATE_PACKAGE "openclash" "vernesong/OpenClash" "dev" "pkg"
-# UPDATE_PACKAGE "passwall" "Openwrt-Passwall/openwrt-passwall" "main" "pkg"
-# UPDATE_PACKAGE "passwall2" "Openwrt-Passwall/openwrt-passwall2" "main" "pkg"
+# UPDATE_PACKAGE "openclash" "vernesong/OpenClash" "dev" "pkg" "luci-app-openclash"
+# UPDATE_PACKAGE "passwall" "Openwrt-Passwall/openwrt-passwall" "main" "pkg" "luci-app-passwall"
+# UPDATE_PACKAGE "passwall2" "Openwrt-Passwall/openwrt-passwall2" "main" "pkg" "luci-app-passwall2"
 # honk + luci-app-honk + luci-lib-daeuniverse + vmlinux-btf(-builtin) 全部取自
 # 上游维护方 daeuniverse/openwrt-packages。整仓克隆：honk 的 Build/Prepare 要求
 # 源码位于 honk/src，该目录被上游 .gitignore 排除、由 Settings.sh 另行补齐。
 # 注意 honk 只支持 25.12（内核 6.12），且 BTF 依赖用 vmlinux-btf-builtin 满足。
 #UPDATE_PACKAGE "daeuniverse" "daeuniverse/openwrt-packages" "main"
-UPDATE_PACKAGE "nikki" "nikkinikki-org/OpenWrt-nikki" "main"
+UPDATE_PACKAGE "nikki" "nikkinikki-org/OpenWrt-nikki" "main" "" "nikki"
 
 # UPDATE_PACKAGE "diskmanager" "4IceG/luci-app-mini-diskmanager" "main"
 # UPDATE_PACKAGE "qmodem" "FUjr/QModem" "main"
+# 普通模式示例：$5 只用于清理 feeds 旧目录，整仓内容会被整体移动到 ./package/packages，不会按 $5 提取
 #UPDATE_PACKAGE "viking" "VIKINGYFY/packages" "main" "" "axonhub gecoosac miniupnpd sing-box luci-app-homeproxy luci-app-timewol luci-app-upnp luci-app-wolplus luci-app-wolultra"
-UPDATE_PACKAGE "easytier" "EasyTier/luci-app-easytier" "main"
+UPDATE_PACKAGE "easytier" "EasyTier/luci-app-easytier" "main" "" "easytier"
 UPDATE_PACKAGE "viking" "VIKINGYFY/packages" "main" "pkg" "miniupnpd luci-app-upnp"
 
 # UPDATE_PACKAGE "diskman" "sbwml/luci-app-diskman" "main"

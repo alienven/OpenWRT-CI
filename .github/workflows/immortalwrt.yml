@@ -18,7 +18,7 @@ on:
         type: choice
         options:
           - master
-          - openwrt-25.12
+          - v25.12.2
 
 #CI权限
 permissions: write-all
