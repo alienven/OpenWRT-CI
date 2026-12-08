@@ -136,6 +136,109 @@ jobs:
 
           make download -j$(nproc)
 
+      # honk 的 build.sh 用 rust-toolchain.toml（1.100.0）和
+      # crates/honk-ebpf/rust-toolchain.toml（nightly-2026-10-20）里钉的
+      # 工具链编译，并要求目标 x86_64-unknown-linux-musl 的标准库和
+      # bpf-linker 就位。之前这一步被删掉，日志里 rustup 只能自动补
+      # host 版 1.100.0-x86_64-unknown-linux-gnu，缺 musl 的 core，
+      # 于是 honk 在 cfg-if 上炸在 error[E0463]: can't find crate for `core`。
+      - name: Initialization Honk Toolchain
+        run: |
+          cd ./wrt/
+
+          # 只在 honk 真的被选中时才准备 Rust：defconfig 可能因依赖不满足
+          # 静默丢掉它，那种情况下装工具链纯属浪费
+          if ! grep -q '^CONFIG_PACKAGE_honk=y' .config; then
+            echo "honk is not selected in .config, skip rust toolchain"
+            exit 0
+          fi
+
+          HONK_PKG=$(ls -d ./package/*/honk 2>/dev/null | head -n 1)
+          if [ ! -d "$HONK_PKG" ]; then
+            echo "honk package directory not found, skip rust toolchain"
+            exit 0
+          fi
+
+          # 版本从 honk 源码里读，不硬编码：上游改 tag 时这里自动跟随
+          HONK_SRC=$(ls -d ./package/*/honk/src 2>/dev/null | head -n 1)
+          RUST_STABLE=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' "$HONK_SRC/rust-toolchain.toml" 2>/dev/null | head -n 1)
+          RUST_NIGHTLY=$(sed -n 's/^channel *= *"\([^"]*\)"/\1/p' "$HONK_SRC/crates/honk-ebpf/rust-toolchain.toml" 2>/dev/null | head -n 1)
+          BPF_LINKER_VERSION=$(sed -n 's/^BPF_LINKER_VERSION=//p' "$HONK_SRC/.github/ci/pins.env" 2>/dev/null | head -n 1)
+          BPF_LINKER_SHA256=$(sed -n 's/^BPF_LINKER_SHA256=//p' "$HONK_SRC/.github/ci/pins.env" 2>/dev/null | head -n 1)
+          : "${RUST_STABLE:=1.100.0}" "${RUST_NIGHTLY:=nightly-2026-10-20}" "${BPF_LINKER_VERSION:=0.11.0}"
+
+          echo "honk: rust stable=$RUST_STABLE nightly=$RUST_NIGHTLY bpf-linker=$BPF_LINKER_VERSION"
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --no-modify-path
+          fi
+          . "$HOME/.cargo/env"
+
+          # musl target 的标准库必须显式装：stable 默认只带 host gnu 目标，
+          # 缺它 cargo 就报 E0463。rustfmt/clippy 也一并装齐，避免rust-toolchain.toml
+          # 触发 rustup 自动补装时又补出一个没有 musl 目标的半成品。
+          rustup toolchain install "$RUST_STABLE" --profile minimal \
+            --component rustfmt --component clippy \
+            --target x86_64-unknown-linux-musl --target aarch64-unknown-linux-musl
+          rustup toolchain install "$RUST_NIGHTLY" --profile minimal \
+            --component rust-src --component llvm-tools
+          rustup default "$RUST_STABLE"
+
+          # eBPF 目标用 nightly + bpf-linker
+          if ! command -v bpf-linker >/dev/null 2>&1; then
+            curl -fsSL --retry 3 -o /tmp/bpf-linker.tar.zst \
+              "https://github.com/aya-rs/bpf-linker/releases/download/v${BPF_LINKER_VERSION}/bpf-linker-x86_64-unknown-linux-musl.tar.zst"
+            if [ -n "$BPF_LINKER_SHA256" ]; then
+              echo "${BPF_LINKER_SHA256}  /tmp/bpf-linker.tar.zst" | sha256sum -c -
+            fi
+            sudo tar --zstd -xf /tmp/bpf-linker.tar.zst -C /usr/local/bin
+          fi
+          bpf-linker --version
+
+          # 每个 run 步骤都是新 shell，cargo/rustup 得进 PATH 才能被后续步骤用
+          echo "$HOME/.cargo/bin" >> $GITHUB_PATH
+          echo "/usr/local/bin" >> $GITHUB_PATH
+
+          # 硬校验：musl 的 core 真的在，就在这一步拦下，而不是等 honk 编到一半报 E0463
+          MUSL_STD="$(rustc +"$RUST_STABLE" --print sysroot)/lib/rustlib/x86_64-unknown-linux-musl/lib"
+          if ! ls "$MUSL_STD"/libcore-*.rlib >/dev/null 2>&1; then
+            echo "ERROR: $RUST_STABLE has no x86_64-unknown-linux-musl std at $MUSL_STD"
+            rustup target add --toolchain "$RUST_STABLE" x86_64-unknown-linux-musl
+            ls "$MUSL_STD" >/dev/null 2>&1 || { rustup target list --installed --toolchain "$RUST_STABLE" || true; exit 1; }
+          fi
+
+          rustc --version
+          rustup target list --installed --toolchain "$RUST_STABLE"
+
+          echo "========== Honk Toolchain Ready =========="
+
+      # 单独把 honk 打穿：它依赖外部 Rust 工具链，混进并行 world 里报错会被淹没，
+      # 而且第一次失败后 make -j1 重跑不会重编 feeds 的 host 包
+      - name: Compile Honk
+        run: |
+          cd ./wrt/
+
+          # 没被选中就别单独编：直接给 package 目标会绕开选包逻辑，
+          # 把本来被 world 跳过的 honk 强行编出来（不支持的 arch 上必炸）
+          if ! grep -q '^CONFIG_PACKAGE_honk=y' .config; then
+            echo "honk is not selected in .config, skip"
+            exit 0
+          fi
+
+          # package 目录名决定 make 目标名：./package/daeuniverse/honk
+          # 对应 package/daeuniverse/honk/compile
+          HONK_PKG=$(ls -d ./package/*/honk 2>/dev/null | head -n 1)
+          if [ ! -d "$HONK_PKG" ]; then
+            echo "honk package directory not found, skip"
+            exit 0
+          fi
+          HONK_TARGET="package/${HONK_PKG#./package/}/compile"
+
+          # 直接给 package 目标不会先编 tools/toolchain，先跑一次 prepare 补齐
+          make prepare -j$(nproc)
+          make "$HONK_TARGET" V=s CONFIG_PACKAGE_vmlinux-btf=
+
       - name: Compile Firmware
         run: |
           cd ./wrt/
