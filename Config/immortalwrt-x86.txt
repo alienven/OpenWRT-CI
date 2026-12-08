@@ -2,6 +2,10 @@ CONFIG_TARGET_x86=y
 CONFIG_TARGET_x86_64=y
 CONFIG_TARGET_x86_64_DEVICE_generic=y
 CONFIG_DEVEL=y
+# 把每个包的构建输出写进 ./logs/<包路径>/<target>.txt。
+# 不打开时 OpenWrt 只在控制台打一行 "ERROR: xxx failed to build"，
+# 真正的报错（rust/x.py 之类）被直接丢弃，两轮 CI 都因此看不到原因。
+CONFIG_BUILD_LOG=y
 CONFIG_BUSYBOX_CUSTOM=y
 CONFIG_BUSYBOX_CONFIG_BLKID=y
 CONFIG_BUSYBOX_CONFIG_FEATURE_BLKID_TYPE=y

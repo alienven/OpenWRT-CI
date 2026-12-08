@@ -243,11 +243,35 @@ jobs:
         run: |
           cd ./wrt/
 
-          make -j$(nproc) 2>&1 | tee build.log || {
-            echo "==================== build failed ===================="
-            grep -nE "error:|ERROR|failed to build|No space|Killed" build.log | tail -80
-            exit 1
-          }
+          # 必须开 pipefail：否则管道退出码是 tee 的（恒为 0），
+          # make 失败会被吞掉，job 假成功并发一个空 release。
+          set -o pipefail
+          rm -f build.log
+
+          if make -j$(nproc) 2>&1 | tee build.log; then
+            echo "build ok"
+            exit 0
+          fi
+
+          echo "==================== build failed ===================="
+          # 1) 编译系统最后吐的那行 "failed to build"，靠它定位是哪个包
+          grep -nE "ERROR: package/.* failed to build|^make.*Error [0-9]" build.log | tail -40 || true
+
+          # 2) 真错误在 CONFIG_BUILD_LOG=y 生成的 logs/<包路径>/<target>.txt 里。
+          #    只打印最近被写过的那些，避免把几十个包的日志全刷出来。
+          echo "---- per-package build logs ----"
+          if [ -d ./logs ]; then
+            find ./logs -type f -name "*.txt" -newermt "-120 minutes" 2>/dev/null |
+            while read -r LOG; do
+              grep -qiE "error|fatal|Traceback|command not found|No space" "$LOG" 2>/dev/null || continue
+              echo "########## $LOG"
+              grep -nE -B4 -A18 "error|fatal|Traceback|command not found|No space" "$LOG" | tail -80
+            done
+          else
+            echo "./logs 不存在（CONFIG_BUILD_LOG 未生效）"
+          fi
+
+          exit 1
 
       - name: Machine Space
         run: |
